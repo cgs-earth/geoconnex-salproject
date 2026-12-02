@@ -1,7 +1,7 @@
 # Two images from one file, picked with --target:
 #
-#   serve  the Cloud Run service. job/serve-entrypoint.sh copies the built data
-#          product out of the bucket onto local disk, then runs sal serve.
+#   serve  the service: sal serve over /mnt/sal, where the service VM mounts
+#          its copy of the bucket (see job/serve-vm-startup.sh).
 #   job    the build, run on the ephemeral build VM (the default). sal, a Docker daemon for sal to run
 #          the geoconnex salmodule on, and this project's RDF. `sal build` runs
 #          a SAL module by building and running its container, so the daemon
@@ -10,12 +10,8 @@
 ARG SAL_IMAGE=ghcr.io/cgs-earth/sal:latest
 FROM ${SAL_IMAGE} AS serve
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl jq \
-    && rm -rf /var/lib/apt/lists/*
-COPY job/serve-entrypoint.sh /app/serve-entrypoint.sh
-RUN chmod +x /app/serve-entrypoint.sh
 EXPOSE 8080
-ENTRYPOINT ["/app/serve-entrypoint.sh"]
+ENTRYPOINT ["/app/sal", "serve", "--data", "/mnt/sal"]
 
 
 FROM ${SAL_IMAGE} AS job

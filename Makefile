@@ -21,7 +21,7 @@ IMAGE_REPO ?= $(REGION)-docker.pkg.dev/$(PROJECT)/$(NAME)
 $(TF_DIR)/.terraform:
 	terraform -chdir=$(TF_DIR) init
 
-.PHONY: registry infra images job-run job-run-wait help validate build run construct query sparql serve clean iac plan apply destroy upload
+.PHONY: registry infra images job-run job-run-wait service-start service-stop service-restart service-status help validate build run construct query sparql serve clean iac plan apply destroy upload
 
 validate: ## check every RDF source against its vocabularies; commits nothing
 	sal validate $(SOURCES)
@@ -38,17 +38,17 @@ serve: ## SPARQL endpoint and web UI at http://localhost:8080
 plan: $(TF_DIR)/.terraform ## show what apply would change on Google Cloud
 	terraform -chdir=$(TF_DIR) plan
 
-apply: $(TF_DIR)/.terraform ## create or update everything, including the Cloud Run service; run after make job-run has filled the bucket
+apply: $(TF_DIR)/.terraform ## create or update everything, including the service VM; run after make job-run has filled the bucket
 	terraform -chdir=$(TF_DIR) apply
 
-destroy: $(TF_DIR)/.terraform ## remove the Cloud Run service and the bucket
+destroy: $(TF_DIR)/.terraform ## remove the service VM and the bucket
 	terraform -chdir=$(TF_DIR) destroy
 
 upload: ## copy .sal/data to the bucket, after a build
 	@test -n "$(BUCKET)" || { echo "no bucket: run make apply first, or BUCKET=gs://my-bucket/ make upload"; exit 1; }
 	sal upload --bucket $(BUCKET)
 
-infra: $(TF_DIR)/.terraform ## create the bucket, the build VM template, and the service accounts, but not the service (it cannot start until the job has filled the bucket)
+infra: $(TF_DIR)/.terraform ## create the bucket, the build VM template, and the service accounts, but not the service VM (it has nothing to serve until the job has filled the bucket)
 	terraform -chdir=$(TF_DIR) apply -var deploy_service=false
 
 registry: $(TF_DIR)/.terraform ## create the Artifact Registry repository the images are pushed to
@@ -60,7 +60,7 @@ images: ## build and push the service and job images with Cloud Build
 BUILD_TEMPLATE ?= $(shell terraform -chdir=$(TF_DIR) output -raw build_template 2>/dev/null)
 BUILD_ZONE ?= $(shell terraform -chdir=$(TF_DIR) output -raw build_zone 2>/dev/null)
 
-job-run: ## create the ephemeral build VM without waiting; it builds, uploads, rolls the service and deletes itself
+job-run: ## create the ephemeral build VM without waiting; it builds, uploads, resets the service VM and deletes itself
 	@test -n "$(BUILD_TEMPLATE)" || { echo "no build template: run make infra first"; exit 1; }
 	@vm=$(NAME)-sal-build-$$(date -u +%Y%m%d-%H%M%S) && \
 	gcloud compute instances create $$vm --project $(PROJECT) --zone $(BUILD_ZONE) \
@@ -77,3 +77,24 @@ job-run-wait: ## same as job-run, but block until the VM has deleted itself; che
 	echo "Started $$vm; waiting for it to delete itself" && \
 	while gcloud compute instances describe $$vm --project $(PROJECT) --zone $(BUILD_ZONE) >/dev/null 2>&1; do sleep 30; done && \
 	echo "$$vm is gone: the build ended. Check the Cloud Logging entries for instance_name=$$vm to see whether it succeeded."
+
+# The service VM. Stopped, it costs only its disk and its static address; when
+# it starts it syncs the bucket (quick when nothing changed) and then serves.
+SERVE_INSTANCE ?= $(shell terraform -chdir=$(TF_DIR) output -raw serve_instance 2>/dev/null)
+SERVE_URL ?= $(shell terraform -chdir=$(TF_DIR) output -raw service_url 2>/dev/null)
+
+service-start: ## start the service VM; it syncs the bucket and serves at the service_url output
+	gcloud compute instances start $(SERVE_INSTANCE) --project $(PROJECT) --zone $(BUILD_ZONE)
+	@echo "Starting; it answers at $(SERVE_URL) once the sync is done. make service-status to check."
+
+service-stop: ## stop the service VM; the copy of the data stays on its disk
+	gcloud compute instances stop $(SERVE_INSTANCE) --project $(PROJECT) --zone $(BUILD_ZONE)
+
+service-restart: ## reboot the service VM, so that it syncs the bucket and runs the startup script again
+	gcloud compute instances reset $(SERVE_INSTANCE) --project $(PROJECT) --zone $(BUILD_ZONE)
+
+service-status: ## whether the service VM runs, how far its startup got, and whether it answers
+	@gcloud compute instances describe $(SERVE_INSTANCE) --project $(PROJECT) --zone $(BUILD_ZONE) --format='value(status)'
+	@gcloud compute instances get-serial-port-output $(SERVE_INSTANCE) --project $(PROJECT) --zone $(BUILD_ZONE) 2>/dev/null \
+		| grep -o '==> .*' | tail -5 || true
+	@curl -sS -m 10 -o /dev/null -w 'HTTP %{http_code} from $(SERVE_URL)\n' $(SERVE_URL)/ || echo "not answering yet"

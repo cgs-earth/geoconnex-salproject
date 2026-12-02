@@ -7,8 +7,8 @@
 #   2. create the sal project from the RDF baked into the image
 #   3. sal build
 #   4. sal upload to the bucket
-#   5. ask the Cloud Run service for a new revision, whose instances copy the
-#      new data from the bucket when they start
+#   5. reset the service VM if it is running, so that it syncs the new data
+#      from the bucket when it boots again
 #
 # Environment:
 #   BUCKET              where to upload, e.g. gs://my-bucket/ (required)
@@ -18,7 +18,7 @@
 #   EXCLUDE_SITEMAPS    comma separated sitemap_ids to skip
 #   DOCKER_HOST         use this daemon instead of starting one (e.g. a remote host)
 #   DOCKERD_ARGS        extra dockerd flags
-#   SERVICE_URL         Cloud Run Admin API URL of the service to roll (optional)
+#   SERVE_INSTANCE      projects/P/zones/Z/instances/N of the service VM to reset (optional)
 #   WORK_DIR            where the project is built (default /work)
 set -euo pipefail
 
@@ -112,8 +112,8 @@ log "sal build"
 # this, files from earlier builds (old snapshots, data files of sitemaps that
 # are no longer harvested) stay in the bucket and the service serves them. This
 # runs after the build succeeds, so a failed harvest leaves the old data intact.
-# The window where the bucket is empty is only the upload; running service
-# instances keep the copy they made at start.
+# The window where the bucket is empty is only the upload; the service VM keeps
+# serving the copy it synced when it booted.
 clear_bucket() {
 	local path="${BUCKET#gs://}" bucket prefix token page url resp
 	bucket="${path%%/*}"
@@ -142,18 +142,21 @@ clear_bucket
 log "sal upload to $BUCKET"
 /app/sal upload --bucket "$BUCKET"
 
-# A running instance keeps the copy it made when it started, so a new revision
-# is what makes the service serve this build. Changing a label is enough to
-# create one; terraform ignores that label. A failure here leaves the data
-# uploaded, so it is a warning rather than a failed job.
-if [ -n "${SERVICE_URL:-}" ]; then
-	log "rolling a new revision of the service"
+# The service VM serves the copy it synced when it booted, so resetting it is
+# what makes it serve this build. A stopped VM is left alone: it syncs when it
+# is next started. A failure here leaves the data uploaded, so it is a warning
+# rather than a failed job.
+if [ -n "${SERVE_INSTANCE:-}" ]; then
+	api="https://compute.googleapis.com/compute/v1/$SERVE_INSTANCE"
 	token="$(curl -fsS -H 'Metadata-Flavor: Google' \
 		http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token | jq -r .access_token)"
-	if ! curl -fsS -X PATCH -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-		"$SERVICE_URL?updateMask=template.labels" \
-		-d "{\"template\":{\"labels\":{\"data-version\":\"$(date -u +%Y%m%d-%H%M%S)\"}}}" >/dev/null; then
-		log "warning: could not roll the service; deploy it by hand to pick up the new data"
+	status="$(curl -fsS -H "Authorization: Bearer $token" "$api" | jq -r .status)" || status=""
+	if [ "$status" = RUNNING ]; then
+		log "resetting the service VM so that it syncs the new data"
+		curl -fsS -X POST -H "Authorization: Bearer $token" "$api/reset" >/dev/null \
+			|| log "warning: could not reset the service VM; run make service-restart to pick up the new data"
+	else
+		log "the service VM is ${status:-unreachable}, not running; it syncs the new data when it is next started"
 	fi
 fi
 log "done"

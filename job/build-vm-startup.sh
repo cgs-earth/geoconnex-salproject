@@ -9,7 +9,7 @@
 # memory, so the size of the build is bounded by the disk, not by RAM.
 #
 # Settings arrive as instance metadata attributes: image, bucket,
-# include-sitemaps, exclude-sitemaps, service-url.
+# include-sitemaps, exclude-sitemaps, serve-instance.
 set -uo pipefail
 
 MD=http://metadata.google.internal/computeMetadata/v1
@@ -59,7 +59,7 @@ docker run --rm --privileged --network host --log-driver=gcplogs \
 	-e BUCKET="$BUCKET" \
 	-e INCLUDE_SITEMAPS="$(attr include-sitemaps)" \
 	-e EXCLUDE_SITEMAPS="$(attr exclude-sitemaps)" \
-	-e SERVICE_URL="$(attr service-url)" \
+	-e SERVE_INSTANCE="$(attr serve-instance)" \
 	-e WORK_DIR=/work/project \
 	"$IMAGE"
 status=$?

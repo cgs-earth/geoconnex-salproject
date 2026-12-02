@@ -6,15 +6,16 @@ Started from `sal terraform`, then changed so the graph is built on Google Cloud
 - an Artifact Registry repository with two images, built from the `Dockerfile` in the project root;
 - an **instance template** for an **ephemeral Compute Engine VM**. `make job-run` creates a VM from it;
   the VM runs `sal build` on `data/geoconnex.ttl`, which declares the `geoconnex-salmodule` harvester
-  task, then `sal upload`s the result to the bucket, asks the service for a new revision, and deletes
-  itself. Compute Engine also deletes it after `build_timeout_seconds` whatever it is doing;
-- a **Cloud Run service** that copies the bucket onto local disk when an instance starts and runs
-  `sal serve` over the copy: `/sparql`, `/stac/catalog.json`, `/blobs`;
+  task, then `sal upload`s the result to the bucket, resets the service VM if it is running, and
+  deletes itself. Compute Engine also deletes it after `build_timeout_seconds` whatever it is doing;
+- a **service VM** (Container-Optimized OS, SSD boot disk, static address) that syncs the bucket onto
+  its disk on every boot (`job/serve-vm-startup.sh`) and runs `sal serve` over that copy on port 80:
+  `/sparql`, `/stac/catalog.json`, `/blobs`. A firewall rule opens port 80 to `serve_source_ranges`;
 - a service account for each, with only the bucket access it needs.
 
 ## First deploy
 
-The service cannot start until the job has put something in the bucket, so it is applied last.
+The service VM has nothing to serve until the job has put something in the bucket, so it is applied last.
 
 ```sh
 # set project in terraform.tfvars, then
@@ -22,13 +23,13 @@ make registry                                     # Artifact Registry repository
 make images                                       # Cloud Build builds and pushes the two images
 make infra                                        # bucket, job, service accounts (no service yet)
 make job-run                                      # build the graph and upload it (hours)
-make apply                                        # now create the service
+make apply                                        # now create the service VM
 ```
 
 For a quick end-to-end check first, set `include_sitemaps = "ref:dams"` in `terraform.tfvars`,
 `terraform apply -var deploy_service=false`, and `make job-run`; clear it for the full build.
 
-After that, every `make job-run` rebuilds, uploads, and rolls the service onto the new data.
+After that, every `make job-run` rebuilds, uploads, and resets the service VM onto the new data.
 
 ## Things to know
 
@@ -46,16 +47,23 @@ After that, every `make job-run` rebuilds, uploads, and rolls the service onto t
   succeeded.
 - **Stale data.** `sal upload` never deletes objects, so the job empties the bucket after a successful
   build and before uploading, so that nothing from an earlier build is served.
-- **Service memory.** Each service instance still holds a full copy of the table in `memory`, because
-  Cloud Run's filesystem is in memory. About 9 GB of compressed JSON-LD is harvested, so size it from a
-  real run, and drop big sitemaps with `exclude_sitemaps` if needed
-  (`usgs:national_geologic_map` is over half of it).
-- **Cold start.** A service instance copies the whole data product before it listens;
-  `startup_failure_threshold` (10 seconds each) bounds how long that may take. Keep `min_instances = 1`
-  if cold starts matter.
+- **Why a VM and not Cloud Run.** The data product (about 32 GB) is larger than Cloud Run's 32Gi memory
+  limit, so it cannot be copied into an instance, and over a Cloud Storage FUSE mount every query pays
+  round trips to the bucket. The VM keeps a copy on a Persistent Disk SSD, and memory DuckDB does not
+  use becomes page cache over it.
+- **Stopping and starting.** `make service-stop` keeps the disk, so `make service-start` only syncs what
+  changed before serving; the first boot copies everything. A stopped VM costs its disk and the static
+  address. A running VM costs the machine type around the clock.
+- **New data.** A build resets the service VM if it is running; a stopped VM syncs when it is next
+  started. During a build's upload the bucket is incomplete, so a VM started then syncs a partial
+  table; `make service-restart` after the build fixes that.
+- **Plain HTTP.** The service answers on port 80 at a static IP. For HTTPS, put an external HTTPS load
+  balancer with a managed certificate in front, or run a reverse proxy such as Caddy on the VM with a
+  domain name.
+- **Startup script changes** (`job/serve-vm-startup.sh`, `with_ui`, the image) reach the VM at its next
+  boot: `make service-restart`. A new serve image also needs `make images` first.
 - `terraform.tfvars` sets `with_ui = true`, whose `/api/sql` runs arbitrary DuckDB statements on a
   public service. Remove it unless that is intended.
-- Terraform ignores the service's `data-version` label; the job sets it to force a new revision.
 
 ## Vocabularies
 

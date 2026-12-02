@@ -4,9 +4,11 @@
 #   - an ephemeral Compute Engine VM (created by `make job-run` from an instance
 #     template, deleted when it finishes) builds the Geoconnex graph (sal build)
 #     and uploads it to the bucket; see README.md for the order to apply things in
-#   - a Cloud Run SERVICE copies the bucket onto local disk when an instance
-#     starts and runs sal serve over the copy, rather than mounting the bucket
-#     with Cloud Storage FUSE as sal terraform generates
+#   - a persistent Compute Engine VM (the service) syncs the bucket onto its SSD
+#     boot disk when it boots and runs sal serve over that copy, rather than a
+#     Cloud Run service over the bucket mounted with Cloud Storage FUSE as sal
+#     terraform generates. Stop it when it is not needed; start it again with
+#     make service-start
 #   - an Artifact Registry repository holds the two images (make images)
 #
 # No key is stored anywhere: each service account's access to the bucket is all
@@ -35,11 +37,10 @@ locals {
   repo_url    = "${var.region}-docker.pkg.dev/${var.project}/${var.name}"
   serve_image = coalesce(var.serve_image, "${local.repo_url}/serve:latest")
   job_image   = coalesce(var.job_image, "${local.repo_url}/job:latest")
-}
 
-resource "google_project_service" "run" {
-  service            = "run.googleapis.com"
-  disable_on_destroy = false
+  # The build VMs and the service VM share one zone.
+  zone       = coalesce(var.build_zone, "${var.region}-a")
+  serve_name = "${var.name}-sal-serve"
 }
 
 # The data product. sal upload writes the whole .sal/data layout here: the
@@ -83,8 +84,8 @@ resource "google_artifact_registry_repository" "images" {
 # Run's filesystem is in memory, so the whole working copy of the table, the
 # Docker images and DuckDB would share one memory limit. The VM works on its
 # boot disk instead. `make job-run` creates a VM from the template below; the
-# VM runs the job image (sal build, sal upload, roll the service) and then
-# deletes itself. If it never gets that far, its max run duration deletes it.
+# VM runs the job image (sal build, sal upload, reset the service VM so that it
+# syncs the new data) and then deletes itself. If it never gets that far, its max run duration deletes it.
 
 resource "google_project_service" "compute" {
   service            = "compute.googleapis.com"
@@ -92,8 +93,8 @@ resource "google_project_service" "compute" {
 }
 
 # The identity the build VM runs as: it writes the data product to the bucket,
-# pulls the job image, writes logs, asks the service for a new revision so that
-# it picks the data up, and deletes its own VM.
+# pulls the job image, writes logs, resets the service VM so that it picks the
+# data up, and deletes its own VM.
 resource "google_service_account" "build" {
   account_id   = "${var.name}-sal-build"
   display_name = "sal build VM for ${var.name}"
@@ -180,7 +181,7 @@ resource "google_compute_instance_template" "build" {
     bucket           = "gs://${google_storage_bucket.data.name}/"
     include-sitemaps = var.include_sitemaps
     exclude-sitemaps = var.exclude_sitemaps
-    service-url      = var.deploy_service ? "https://run.googleapis.com/v2/projects/${var.project}/locations/${var.region}/services/${var.name}-sal" : ""
+    serve-instance   = var.deploy_service ? "projects/${var.project}/zones/${local.zone}/instances/${local.serve_name}" : ""
   }
 
   lifecycle {
@@ -196,10 +197,17 @@ resource "google_compute_instance_template" "build" {
 
 # ------------------------------------------------------------------ service
 
-# The identity the service runs as, with read access to the bucket and
-# nothing else.
+# The service is a persistent VM rather than Cloud Run: the data product is
+# larger than Cloud Run's 32Gi memory limit, and reading it over a Cloud
+# Storage FUSE mount made every query pay a round trip to the bucket. The VM
+# keeps a copy of the bucket on its SSD boot disk, which survives a stop, and
+# its page cache holds the hot part of the table in memory. Stop it
+# (make service-stop) to pay only for the disk and the address.
+
+# The identity the service VM runs as: it reads the bucket, pulls the serve
+# image, and writes logs.
 resource "google_service_account" "serve" {
-  account_id   = "${var.name}-sal-serve"
+  account_id   = local.serve_name
   display_name = "sal serve for ${var.name}"
 }
 
@@ -209,104 +217,122 @@ resource "google_storage_bucket_iam_member" "serve_reads_data" {
   member = "serviceAccount:${google_service_account.serve.email}"
 }
 
-# The service copies the bucket onto local disk when an instance starts and
-# serves that copy. Cloud Run's filesystem is in memory, so the table counts
-# against `memory`, and nothing listens until the copy is done, which is what
-# the startup probe waits for. Turn deploy_service off for the first apply: it
-# cannot start until the job has put something in the bucket.
-resource "google_cloud_run_v2_service" "serve" {
+# gcloud storage rsync also reads the bucket's own metadata (storage.buckets.get),
+# which objectViewer does not grant.
+resource "google_storage_bucket_iam_member" "serve_reads_bucket" {
+  bucket = google_storage_bucket.data.name
+  role   = "roles/storage.legacyBucketReader"
+  member = "serviceAccount:${google_service_account.serve.email}"
+}
+
+resource "google_artifact_registry_repository_iam_member" "serve_pulls_image" {
+  project    = var.project
+  location   = google_artifact_registry_repository.images.location
+  repository = google_artifact_registry_repository.images.name
+  role       = "roles/artifactregistry.reader"
+  member     = "serviceAccount:${google_service_account.serve.email}"
+}
+
+resource "google_project_iam_member" "serve_writes_logs" {
+  project = var.project
+  role    = "roles/logging.logWriter"
+  member  = "serviceAccount:${google_service_account.serve.email}"
+}
+
+# A static address, so the endpoint keeps its URL across stops and starts.
+resource "google_compute_address" "serve" {
+  name   = local.serve_name
+  region = var.region
+
+  depends_on = [google_project_service.compute]
+}
+
+# The service answers plain HTTP on port 80 at the static address. Narrow
+# serve_source_ranges to restrict who can reach it.
+resource "google_compute_firewall" "serve_http" {
+  name          = "${local.serve_name}-http"
+  network       = var.build_network
+  direction     = "INGRESS"
+  source_ranges = var.serve_source_ranges
+  target_tags   = [local.serve_name]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["80"]
+  }
+
+  depends_on = [google_project_service.compute]
+}
+
+# The service cannot answer until the build job has put the data product in
+# the bucket, so turn deploy_service off for the first apply (make infra).
+resource "google_compute_instance" "serve" {
   count = var.deploy_service ? 1 : 0
 
-  name                = "${var.name}-sal"
-  location            = var.region
-  ingress             = "INGRESS_TRAFFIC_ALL"
-  deletion_protection = false
+  name         = local.serve_name
+  description  = "Serves the ${var.name} data product with sal serve from a copy on its SSD"
+  zone         = local.zone
+  machine_type = var.serve_machine_type
+  tags         = [local.serve_name]
 
-  template {
-    service_account                  = google_service_account.serve.email
-    timeout                          = "${var.request_timeout_seconds}s"
-    max_instance_request_concurrency = var.concurrency
+  # Changing the machine type stops and starts the VM.
+  allow_stopping_for_update = true
 
-    scaling {
-      min_instance_count = var.min_instances
-      max_instance_count = var.max_instances
-    }
-
-    containers {
-      image = local.serve_image
-
-      ports {
-        container_port = 8080
-      }
-
-      env {
-        name  = "BUCKET_NAME"
-        value = google_storage_bucket.data.name
-      }
-      env {
-        name  = "WITH_UI"
-        value = var.with_ui ? "1" : ""
-      }
-
-      resources {
-        limits = {
-          cpu    = var.cpu
-          memory = var.memory
-        }
-        # CPU is only allocated while a request is being handled, which is
-        # what makes an idle service free. startup_cpu_boost speeds the copy.
-        cpu_idle          = true
-        startup_cpu_boost = true
-      }
-
-      startup_probe {
-        initial_delay_seconds = 5
-        period_seconds        = 10
-        failure_threshold     = var.startup_failure_threshold
-
-        tcp_socket {
-          port = 8080
-        }
-      }
+  boot_disk {
+    auto_delete = true
+    initialize_params {
+      image = "projects/cos-cloud/global/images/family/cos-stable"
+      size  = var.serve_disk_size_gb
+      type  = "pd-ssd"
     }
   }
 
-  # The build VM sets this label to force a new revision after an upload.
+  network_interface {
+    network    = var.build_network
+    subnetwork = var.build_subnetwork
+    access_config {
+      nat_ip = google_compute_address.serve.address
+    }
+  }
+
+  service_account {
+    email  = google_service_account.serve.email
+    scopes = ["cloud-platform"]
+  }
+
+  scheduling {
+    automatic_restart   = true
+    on_host_maintenance = "MIGRATE"
+  }
+
+  # The startup script runs on every boot: sync the bucket, then serve. A
+  # change here reaches the VM at its next boot (make service-restart).
+  metadata = {
+    startup-script = file("${path.module}/../job/serve-vm-startup.sh")
+    image          = local.serve_image
+    bucket         = "gs://${google_storage_bucket.data.name}/"
+    with-ui        = var.with_ui ? "1" : ""
+  }
+
   lifecycle {
-    ignore_changes = [template[0].labels]
+    # cos-stable moves on; that must not replace the VM and its copy of the data.
+    ignore_changes = [boot_disk[0].initialize_params[0].image]
   }
 
   depends_on = [
-    google_project_service.run,
     google_storage_bucket_iam_member.serve_reads_data,
+    google_artifact_registry_repository_iam_member.serve_pulls_image,
   ]
 }
 
-# After an upload the build VM patches the service so that a new revision
-# starts, and its instances copy the new data. That needs permission to update
-# the service, and to act as the identity the service runs as.
-resource "google_cloud_run_v2_service_iam_member" "build_updates_service" {
+# After an upload the build VM resets the service VM, if it is running, so
+# that it syncs the new data when it boots again.
+resource "google_compute_instance_iam_member" "build_resets_service" {
   count = var.deploy_service ? 1 : 0
 
-  name     = google_cloud_run_v2_service.serve[0].name
-  location = google_cloud_run_v2_service.serve[0].location
-  role     = "roles/run.developer"
-  member   = "serviceAccount:${google_service_account.build.email}"
-}
-
-resource "google_service_account_iam_member" "build_acts_as_serve" {
-  service_account_id = google_service_account.serve.name
-  role               = "roles/iam.serviceAccountUser"
-  member             = "serviceAccount:${google_service_account.build.email}"
-}
-
-# A SPARQL endpoint is usually meant to be queried by anyone; set public to
-# false to require an identity token instead.
-resource "google_cloud_run_v2_service_iam_member" "public" {
-  count = var.deploy_service && var.public ? 1 : 0
-
-  name     = google_cloud_run_v2_service.serve[0].name
-  location = google_cloud_run_v2_service.serve[0].location
-  role     = "roles/run.invoker"
-  member   = "allUsers"
+  project       = var.project
+  zone          = local.zone
+  instance_name = google_compute_instance.serve[0].name
+  role          = "roles/compute.instanceAdmin.v1"
+  member        = "serviceAccount:${google_service_account.build.email}"
 }

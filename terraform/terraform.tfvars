@@ -3,13 +3,13 @@
 # The Google Cloud project ID to deploy into (required).
 project = "knowledge-and-insights"
 # region = "us-central1"
-public  = true
 with_ui = true
 # Commented out to include all sitemaps
 # include_sitemaps = "ref:dams,ref:mainstems,wwdh:noaa_rfc"
+include_sitemaps = "epa:wqp,usgs:monitoring_locations,ref:mainstems,wwdh:snotel,wwdh:awdb_forecasts,wwdh:usbr:rise,wwdh:noaa_rfc,wwdh:usace:access_to_water"
 # Over half of the harvest; skipped so the table fits in the service's memory.
-exclude_sitemaps = "usgs:national_geologic_map,usgs:sciencebase"
-# The service holds its copy of the data product in memory (Cloud Run's
-# filesystem is in memory) on top of what DuckDB uses. 24Gi needs at least 6 CPUs.
-cpu    = "6"
-memory = "24Gi"
+# exclude_sitemaps = "usgs:national_geologic_map,usgs:sciencebase"
+# The service VM: 64 GB of memory, so the page cache holds much of the table,
+# and an SSD boot disk with the copy of the data product.
+serve_machine_type = "n2-highmem-8"
+serve_disk_size_gb = 200
