@@ -118,6 +118,30 @@ variable "build_timeout_seconds" {
   default     = 43200
 }
 
+variable "push_machine_type" {
+  description = "Machine type of the publish VM, which copies the data product from the bucket and pushes it to Artifact Registry."
+  type        = string
+  default     = "n2-standard-8"
+}
+
+variable "push_disk_size_gb" {
+  description = "Boot disk of the publish VM, which holds a copy of the data product while it is pushed. Deleted with the VM."
+  type        = number
+  default     = 200
+}
+
+variable "push_timeout_seconds" {
+  description = "How long the publish VM may live before Compute Engine deletes it."
+  type        = number
+  default     = 14400
+}
+
+variable "data_product_public" {
+  description = "Whether anyone can pull the published data product from Artifact Registry without credentials. An organization policy restricting public sharing blocks this."
+  type        = bool
+  default     = true
+}
+
 variable "include_sitemaps" {
   description = "Comma separated Geoconnex sitemap_ids to harvest, such as ref:dams,ref:states. Empty harvests all of them. For a quick test run."
   type        = string

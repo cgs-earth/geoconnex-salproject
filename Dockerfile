@@ -41,6 +41,7 @@ RUN set -e; d="$(mktemp -d)"; cd "$d"; \
     mkdir -p /app/seed && cp -R .sal/data/blobs/. /app/seed/; \
     ls /app/seed | wc -l
 COPY job/entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+COPY job/push.sh /app/push.sh
+RUN chmod +x /app/entrypoint.sh /app/push.sh
 
 ENTRYPOINT ["/app/entrypoint.sh"]

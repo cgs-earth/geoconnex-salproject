@@ -33,6 +33,16 @@ output "image_repository" {
   value       = local.repo_url
 }
 
+output "data_product_ref" {
+  description = "Where make publish pushes the data product; oras pull or sal pull take this with :latest."
+  value       = local.data_product_ref
+}
+
+output "push_template" {
+  description = "The instance template make publish creates the ephemeral publish VM from."
+  value       = google_compute_instance_template.push.name
+}
+
 output "build_template" {
   description = "The instance template make job-run creates the ephemeral build VM from."
   value       = google_compute_instance_template.build.name

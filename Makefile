@@ -21,7 +21,7 @@ IMAGE_REPO ?= $(REGION)-docker.pkg.dev/$(PROJECT)/$(NAME)
 $(TF_DIR)/.terraform:
 	terraform -chdir=$(TF_DIR) init
 
-.PHONY: registry infra images job-run job-run-wait service-start service-stop service-restart service-status help validate build run construct query sparql serve clean iac plan apply destroy upload
+.PHONY: registry infra images job-run job-run-wait service-start service-stop service-restart service-status help validate build run construct query sparql serve clean iac plan apply destroy upload publish publish-wait
 
 validate: ## check every RDF source against its vocabularies; commits nothing
 	sal validate $(SOURCES)
@@ -77,6 +77,30 @@ job-run-wait: ## same as job-run, but block until the VM has deleted itself; che
 	echo "Started $$vm; waiting for it to delete itself" && \
 	while gcloud compute instances describe $$vm --project $(PROJECT) --zone $(BUILD_ZONE) >/dev/null 2>&1; do sleep 30; done && \
 	echo "$$vm is gone: the build ended. Check the Cloud Logging entries for instance_name=$$vm to see whether it succeeded."
+
+# Publishing: an ephemeral VM copies the data product from the bucket and runs
+# sal push to the public data repository in Artifact Registry. Anyone can then
+#   oras pull $(DATA_PRODUCT):latest      or      sal pull $(DATA_PRODUCT):latest
+PUSH_TEMPLATE ?= $(shell terraform -chdir=$(TF_DIR) output -raw push_template 2>/dev/null)
+DATA_PRODUCT ?= $(shell terraform -chdir=$(TF_DIR) output -raw data_product_ref 2>/dev/null)
+
+publish: ## push the built data product in the bucket to Artifact Registry (public) from an ephemeral VM, without waiting
+	@test -n "$(PUSH_TEMPLATE)" || { echo "no publish template: run make apply first"; exit 1; }
+	@vm=$(NAME)-sal-push-$$(date -u +%Y%m%d-%H%M%S) && \
+	gcloud compute instances create $$vm --project $(PROJECT) --zone $(BUILD_ZONE) \
+		--source-instance-template $(PUSH_TEMPLATE) --quiet >/dev/null && \
+	echo "Started $$vm; it deletes itself when the push ends" && \
+	echo "Pull with: oras pull $(DATA_PRODUCT):latest   or   sal pull $(DATA_PRODUCT):latest" && \
+	echo "Logs: https://console.cloud.google.com/logs/query;query=resource.type%3D%22gce_instance%22%20labels.instance_name%3D%22$$vm%22?project=$(PROJECT)"
+
+publish-wait: ## same as publish, but block until the VM has deleted itself; check the logs for whether the push succeeded
+	@test -n "$(PUSH_TEMPLATE)" || { echo "no publish template: run make apply first"; exit 1; }
+	@vm=$(NAME)-sal-push-$$(date -u +%Y%m%d-%H%M%S) && \
+	gcloud compute instances create $$vm --project $(PROJECT) --zone $(BUILD_ZONE) \
+		--source-instance-template $(PUSH_TEMPLATE) --quiet >/dev/null && \
+	echo "Started $$vm; waiting for it to delete itself" && \
+	while gcloud compute instances describe $$vm --project $(PROJECT) --zone $(BUILD_ZONE) >/dev/null 2>&1; do sleep 30; done && \
+	echo "$$vm is gone. Check the Cloud Logging entries for instance_name=$$vm, then: oras pull $(DATA_PRODUCT):latest"
 
 # The service VM. Stopped, it costs only its disk and its static address; when
 # it starts it syncs the bucket (quick when nothing changed) and then serves.

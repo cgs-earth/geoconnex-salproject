@@ -38,6 +38,11 @@ locals {
   serve_image = coalesce(var.serve_image, "${local.repo_url}/serve:latest")
   job_image   = coalesce(var.job_image, "${local.repo_url}/job:latest")
 
+  # The data product as an OCI artifact, in its own repository so that it can
+  # be public while the images stay private.
+  data_repo_name   = "${var.name}-data"
+  data_product_ref = "${var.region}-docker.pkg.dev/${var.project}/${local.data_repo_name}/${var.name}"
+
   # The build VMs and the service VM share one zone.
   zone       = coalesce(var.build_zone, "${var.region}-a")
   serve_name = "${var.name}-sal-serve"
@@ -76,6 +81,28 @@ resource "google_artifact_registry_repository" "images" {
   format        = "DOCKER"
 
   depends_on = [google_project_service.artifactregistry]
+}
+
+# Holds the data product, pushed by make publish with sal push. Docker format
+# because that is what holds OCI artifacts in Artifact Registry.
+resource "google_artifact_registry_repository" "data" {
+  repository_id = local.data_repo_name
+  location      = var.region
+  format        = "DOCKER"
+  description   = "The ${var.name} data product as an OCI artifact: oras pull or sal pull"
+
+  depends_on = [google_project_service.artifactregistry]
+}
+
+# Anyone can pull without credentials.
+resource "google_artifact_registry_repository_iam_member" "data_public" {
+  count = var.data_product_public ? 1 : 0
+
+  project    = var.project
+  location   = google_artifact_registry_repository.data.location
+  repository = google_artifact_registry_repository.data.name
+  role       = "roles/artifactregistry.reader"
+  member     = "allUsers"
 }
 
 # ---------------------------------------------------------------- build VM
@@ -192,6 +219,117 @@ resource "google_compute_instance_template" "build" {
     google_project_service.compute,
     google_storage_bucket_iam_member.build_writes_data,
     google_artifact_registry_repository_iam_member.build_pulls_image,
+  ]
+}
+
+# ---------------------------------------------------------------- publish VM
+
+# `make publish` creates an ephemeral VM from this template. It copies the data
+# product from the bucket, runs sal push to the data repository, and deletes
+# itself (job/push-vm-startup.sh).
+
+resource "google_service_account" "push" {
+  account_id   = "${var.name}-sal-push"
+  display_name = "sal publish VM for ${var.name}"
+}
+
+resource "google_storage_bucket_iam_member" "push_reads_data" {
+  bucket = google_storage_bucket.data.name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.push.email}"
+}
+
+# gcloud storage rsync also reads the bucket's own metadata.
+resource "google_storage_bucket_iam_member" "push_reads_bucket" {
+  bucket = google_storage_bucket.data.name
+  role   = "roles/storage.legacyBucketReader"
+  member = "serviceAccount:${google_service_account.push.email}"
+}
+
+resource "google_artifact_registry_repository_iam_member" "push_writes_data" {
+  project    = var.project
+  location   = google_artifact_registry_repository.data.location
+  repository = google_artifact_registry_repository.data.name
+  role       = "roles/artifactregistry.writer"
+  member     = "serviceAccount:${google_service_account.push.email}"
+}
+
+# Pulls the job image, which carries sal and push.sh.
+resource "google_artifact_registry_repository_iam_member" "push_pulls_image" {
+  project    = var.project
+  location   = google_artifact_registry_repository.images.location
+  repository = google_artifact_registry_repository.images.name
+  role       = "roles/artifactregistry.reader"
+  member     = "serviceAccount:${google_service_account.push.email}"
+}
+
+resource "google_project_iam_member" "push_writes_logs" {
+  project = var.project
+  role    = "roles/logging.logWriter"
+  member  = "serviceAccount:${google_service_account.push.email}"
+}
+
+# Only VMs named <name>-sal-push-*.
+resource "google_project_iam_member" "push_deletes_itself" {
+  project = var.project
+  role    = "roles/compute.instanceAdmin.v1"
+  member  = "serviceAccount:${google_service_account.push.email}"
+
+  condition {
+    title      = "only publish VMs"
+    expression = "resource.type == \"compute.googleapis.com/Instance\" && resource.name.extract(\"/instances/{name}\").startsWith(\"${var.name}-sal-push-\")"
+  }
+}
+
+resource "google_compute_instance_template" "push" {
+  name_prefix  = "${var.name}-sal-push-"
+  description  = "Ephemeral VM that pushes the ${var.name} data product to Artifact Registry and deletes itself"
+  machine_type = var.push_machine_type
+
+  disk {
+    source_image = "projects/cos-cloud/global/images/family/cos-stable"
+    disk_size_gb = var.push_disk_size_gb
+    disk_type    = "pd-ssd"
+    boot         = true
+    auto_delete  = true
+  }
+
+  network_interface {
+    network    = var.build_network
+    subnetwork = var.build_subnetwork
+    access_config {}
+  }
+
+  service_account {
+    email  = google_service_account.push.email
+    scopes = ["cloud-platform"]
+  }
+
+  scheduling {
+    automatic_restart           = false
+    on_host_maintenance         = "MIGRATE"
+    instance_termination_action = "DELETE"
+    max_run_duration {
+      seconds = var.push_timeout_seconds
+    }
+  }
+
+  metadata = {
+    startup-script = file("${path.module}/../job/push-vm-startup.sh")
+    image          = local.job_image
+    bucket         = "gs://${google_storage_bucket.data.name}/"
+    target         = local.data_product_ref
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  depends_on = [
+    google_project_service.compute,
+    google_storage_bucket_iam_member.push_reads_data,
+    google_artifact_registry_repository_iam_member.push_writes_data,
+    google_artifact_registry_repository_iam_member.push_pulls_image,
   ]
 }
 

@@ -31,6 +31,23 @@ For a quick end-to-end check first, set `include_sitemaps = "ref:dams"` in `terr
 
 After that, every `make job-run` rebuilds, uploads, and resets the service VM onto the new data.
 
+## Publishing the data product
+
+`make publish` (or `make publish-wait`) creates an ephemeral VM from the `push` instance template. It
+syncs the bucket onto its disk, runs `job/push.sh` in the job image to `sal push` the data product to
+the `<name>-data` Artifact Registry repository, and deletes itself. The repository is public
+(`data_product_public`), so anyone can pull it without credentials:
+
+```sh
+oras pull us-central1-docker.pkg.dev/<project>/geoconnex-salproject-data/geoconnex-salproject:latest
+sal pull  us-central1-docker.pkg.dev/<project>/geoconnex-salproject-data/geoconnex-salproject:latest
+```
+
+`terraform output data_product_ref` prints the reference. Order: `make apply` (creates the repository
+and template), `make images` (the job image must contain `push.sh`), then `make publish`. Run it after a
+`make job-run` has finished. The image repository stays private. An organization policy restricting
+public IAM members blocks the `allUsers` binding; set `data_product_public = false` then.
+
 ## Things to know
 
 - **The build runs on a VM, not in Cloud Run.** Cloud Run's filesystem is in memory, so a build there

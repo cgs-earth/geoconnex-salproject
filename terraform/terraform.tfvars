@@ -6,7 +6,7 @@ project = "knowledge-and-insights"
 with_ui = true
 # Commented out to include all sitemaps
 # include_sitemaps = "ref:dams,ref:mainstems,wwdh:noaa_rfc"
-include_sitemaps = "epa:wqp,usgs:monitoring_locations,ref:mainstems,wwdh:snotel,wwdh:awdb_forecasts,wwdh:usbr:rise,wwdh:noaa_rfc,wwdh:usace:access_to_water"
+# include_sitemaps = "epa:wqp,usgs:monitoring_locations,ref:mainstems,wwdh:snotel,wwdh:awdb_forecasts,wwdh:usbr:rise,wwdh:noaa_rfc,wwdh:usace:access_to_water"
 # Over half of the harvest; skipped so the table fits in the service's memory.
 # exclude_sitemaps = "usgs:national_geologic_map,usgs:sciencebase"
 # The service VM: 64 GB of memory, so the page cache holds much of the table,
